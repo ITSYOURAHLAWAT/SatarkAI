@@ -81,7 +81,7 @@ function createAnalyzeRequest(rawBody: string): Request {
 
 describe("gemini-scam-advisor deterministic fallback", () => {
   it("exposes expected Gemini model and 12000ms AbortController timeout constants", () => {
-    assert.equal(GEMINI_MODEL_NAME, "gemini-2.5-flash");
+    assert.equal(GEMINI_MODEL_NAME, "gemini-3.5-flash-lite");
     assert.equal(GEMINI_REQUEST_TIMEOUT_MS, 12000);
   });
 

@@ -16,8 +16,14 @@ import {
   type ScamChannel,
 } from "./schemas";
 
-/** Gemini model identifier used for structured scam explanation and guidance. */
-export const GEMINI_MODEL_NAME = "gemini-2.5-flash";
+/** Primary Gemini model identifier used for structured scam explanation and guidance. */
+export const GEMINI_MODEL_NAME = "gemini-3.5-flash-lite";
+
+/** Ordered Gemini model candidates tried sequentially within the single timeout budget. */
+export const GEMINI_MODEL_CANDIDATES: readonly string[] = [
+  GEMINI_MODEL_NAME,
+  "gemini-3.1-flash-lite",
+];
 
 /** Request timeout in milliseconds enforced via AbortController on Gemini calls. */
 export const GEMINI_REQUEST_TIMEOUT_MS = 12000;
@@ -349,13 +355,83 @@ function parseAndAnchorGeminiOutput(
 }
 
 /**
- * Invokes Gemini `generateContent` with an `AbortController` timeout and returns anchored output.
+ * Calls a single Gemini model candidate and returns parsed, score-anchored output or `null`.
+ *
+ * @param ai - Initialized `GoogleGenAI` client.
+ * @param modelName - Gemini model identifier to invoke.
+ * @param prompt - Sanitized analysis prompt.
+ * @param abortSignal - Shared timeout `AbortSignal`.
+ * @param heuristics - Precomputed deterministic heuristic evaluation.
+ * @returns Anchored `ScamAdvisorOutput` on success, or `null` on model error/invalid output.
+ */
+async function requestSingleModel(
+  ai: GoogleGenAI,
+  modelName: string,
+  prompt: string,
+  abortSignal: AbortSignal,
+  heuristics: HeuristicEvaluation,
+): Promise<ScamAdvisorOutput | null> {
+  try {
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: prompt,
+      config: {
+        abortSignal,
+        systemInstruction: SYSTEM_INSTRUCTION,
+        temperature: GEMINI_TEMPERATURE,
+        maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
+        responseMimeType: "application/json",
+        responseSchema: GEMINI_ADVISOR_RESPONSE_SCHEMA,
+      },
+    });
+    return parseAndAnchorGeminiOutput(response.text, heuristics);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sequentially tries Gemini model candidates until one returns valid output or timeout aborts.
+ *
+ * @param ai - Initialized `GoogleGenAI` client.
+ * @param prompt - Sanitized analysis prompt.
+ * @param abortSignal - Shared timeout `AbortSignal`.
+ * @param heuristics - Precomputed deterministic heuristic evaluation.
+ * @returns Anchored `ScamAdvisorOutput` on success, or `null` when all candidates fail.
+ */
+async function selectFirstValidCandidate(
+  ai: GoogleGenAI,
+  prompt: string,
+  abortSignal: AbortSignal,
+  heuristics: HeuristicEvaluation,
+): Promise<ScamAdvisorOutput | null> {
+  for (const modelName of GEMINI_MODEL_CANDIDATES) {
+    if (abortSignal.aborted) {
+      return null;
+    }
+    const output = await requestSingleModel(
+      ai,
+      modelName,
+      prompt,
+      abortSignal,
+      heuristics,
+    );
+    if (output !== null) {
+      return output;
+    }
+  }
+  return null;
+}
+
+/**
+ * Invokes Gemini `generateContent` across candidate models with a shared `AbortController`
+ * timeout and returns anchored output.
  *
  * @param apiKey - Validated Gemini API key.
  * @param sanitizedText - PII-redacted text safe for LLM processing.
  * @param channel - Submission channel selected by the user.
  * @param heuristics - Precomputed deterministic heuristic evaluation.
- * @returns Anchored `ScamAdvisorOutput` on success, or `null` on timeout/failure.
+ * @returns Anchored `ScamAdvisorOutput` on success, or `null` when all candidates fail/timeout.
  */
 async function invokeGeminiModel(
   apiKey: string,
@@ -368,24 +444,16 @@ async function invokeGeminiModel(
     () => controller.abort(),
     GEMINI_REQUEST_TIMEOUT_MS,
   );
+  const prompt = buildGeminiPrompt(sanitizedText, channel, heuristics);
+  const ai = new GoogleGenAI({ apiKey });
 
   try {
-    const ai = new GoogleGenAI({ apiKey });
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL_NAME,
-      contents: buildGeminiPrompt(sanitizedText, channel, heuristics),
-      config: {
-        abortSignal: controller.signal,
-        systemInstruction: SYSTEM_INSTRUCTION,
-        temperature: GEMINI_TEMPERATURE,
-        maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
-        responseMimeType: "application/json",
-        responseSchema: GEMINI_ADVISOR_RESPONSE_SCHEMA,
-      },
-    });
-    return parseAndAnchorGeminiOutput(response.text, heuristics);
-  } catch {
-    return null;
+    return await selectFirstValidCandidate(
+      ai,
+      prompt,
+      controller.signal,
+      heuristics,
+    );
   } finally {
     clearTimeout(timeoutId);
   }
